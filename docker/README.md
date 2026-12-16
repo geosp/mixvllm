@@ -4,7 +4,7 @@
 Two DGX Spark–class nodes (GB10, 121 GB unified memory each) serve one model with tensor
 parallelism 2 across nodes. Each node runs `vllm serve` with its own rank, and vLLM's built-in
 multi-process launcher coordinates them; NCCL moves tensors between the GPUs over RDMA (RoCE v2,
-MTU 9000, ~111 Gb/s).
+MTU 9000, two active rails with ~196 Gb/s aggregate RDMA write throughput in the December test).
 
 ```mermaid
 graph LR
@@ -17,11 +17,13 @@ graph LR
     subgraph W["spark-02 · rank 1 · 192.168.100.2"]
         T1["TP shard 1 (GPU)<br/>--headless"]
     end
-    T0 <-->|"NCCL over RoCE<br/>roceP2p1s0f0"| T1
+    T0 <-->|"NCCL over RoCE<br/>roceP2p1s0f0 + rocep1s0f0"| T1
     H -.->|"rendezvous :29501"| W
 ```
 
 How it all fits together, with diagrams: [docs/architecture.md](../docs/architecture.md).
+See the [December 2026 performance baseline](../docs/performance-baseline-2026-12.md) for measurements,
+configuration trade-offs and rollout/rollback. Both physical rails must be working before using the default cluster configuration.
 
 Everything about the cluster lives in one tracked file, [`cluster.yml`](cluster.yml): the
 machines, the model, the image and every NCCL setting. Every node runs the same
@@ -67,7 +69,7 @@ memory before and after. It needs no sudo: `/proc/sys/vm` isn't namespaced, so a
 container (the vLLM image, already on every node) writes the host's settings, which the `docker`
 group already allows. `--no-drop-caches` skips it. By hand:
 ```bash
-docker run --rm --privileged --entrypoint /bin/sh vllm/vllm-openai:v0.32.0 \
+docker run --rm --privileged --entrypoint /bin/sh vllm/vllm-openai:v0.35.0 \
   -c 'sync; echo 3 > /proc/sys/vm/drop_caches && echo 1 > /proc/sys/vm/compact_memory'
 ```
 
@@ -83,9 +85,9 @@ loaded → "Application startup complete"), total (head start → ready), the NC
 appended to `docs/startups.csv` on the control machine (gitignored, a local history), so restarts
 can be compared from data.
 
-A typical restart of `qwen3.8-flash-next` takes about 11 minutes: ~7 reading the 124 GiB of
-weights in two passes (the worker over NFS about as fast as the head from NVMe), ~3 for warmup,
-CUDA graph capture and the API server.
+The December 2026 optimized `qwen3.8-flash-next` run reached readiness in 7m39s (head load 2m34s,
+worker load 2m30s, warmup 4m29s). This is one observed restart, not a cold-start guarantee;
+compilation cache state can change the timing. See the performance baseline linked above.
 
 Tests (no SSH needed): `uv run pytest`.
 
@@ -97,10 +99,11 @@ master_port: 29501
 
 env:                                   # identical on every node
   MODEL_NAME: qwen3.8-flash-next
-  VLLM_IMAGE: vllm/vllm-openai:v0.32.0 # one image for all models
+  VLLM_IMAGE: vllm/vllm-openai:v0.35.0 # one image for all models
   VLLM_ENTRYPOINT: /usr/bin/env
   HF_HOME: /mnt/shared/huggingface
-  NCCL_IB_HCA: roceP2p1s0f0
+  NCCL_IB_HCA: "roceP2p1s0f0,rocep1s0f0"
+  NCCL_IB_GID_INDEX: 3
   # ... every NCCL_* value, with why it's set
 
 nodes:                                 # list order = rank; the first node is the head
@@ -120,7 +123,7 @@ on rank 0, `vllm-worker` elsewhere), `VLLM_HOST_IP` (the node's `mesh_ip`), `CLU
 
 The image is cluster-wide. If a model needs a different vLLM version, note it in that model's
 registry comment and change `VLLM_IMAGE` when switching to it. Upstream images
-(`vllm/vllm-openai:v0.32.0`) need `VLLM_ENTRYPOINT=/usr/bin/env`, since their default entrypoint
+(`vllm/vllm-openai:v0.35.0`) need `VLLM_ENTRYPOINT=/usr/bin/env`, since their default entrypoint
 is `vllm serve` and would swallow the launcher command. NGC images (`nvcr.io/nvidia/vllm:<tag>`)
 need `/opt/nvidia/nvidia_entrypoint.sh`, which enables CUDA forward compatibility on driver 595.
 
@@ -162,7 +165,8 @@ start half-configured.
 `check` verifies these on every node: the RDMA device (`/dev/infiniband`) is present, and on nodes
 reading the model folder over NFS, `/mnt/shared` is mounted with `proto=rdma` and has read-ahead
 ≥ 16384 KB. See [`multi_node_gpu_cluster_with_rdma/setup.md`](../multi_node_gpu_cluster_with_rdma/setup.md)
-for the RoCE setup itself.
+for the RoCE setup itself, including persistent second-rail activation and reboot validation.
+The 192.168.100.x rail still carries NFS/RDMA and bootstrap traffic; 192.168.101.x adds NCCL capacity.
 
 **NFS export over RDMA (spark-01).** `/etc/nfs.conf`:
 ```ini
@@ -184,15 +188,17 @@ rdma-port=20049
 **NFS read-ahead (other nodes).** Read-ahead is how far the NFS client fetches ahead of a
 sequential read. Each request is already 1 MB (`rsize`), but at the default 128 KB read-ahead
 there's too little in flight to fill the RDMA link. With 16 MB, a cold single-file read on spark-02
-went from 914 MB/s to 3.3 GB/s. The worker's model load went from 520 s to 437 s, against 418 s on
-the head from local NVMe, so the worker no longer holds up startup. It only affects loading
-weights, not generation speed. `/etc/systemd/system/nfs-shared-readahead.service`, enabled with
-`sudo systemctl enable --now nfs-shared-readahead.service`:
+went from 914 MB/s to 3.3 GB/s. The earlier worker model load went from 520 s to 437 s, against 418 s on the head from local NVMe.
+In December, a reboot exposed a dependency failure that left read-ahead at 128 KiB (1.1 GB/s);
+with the service active at 16384 KiB, the same shard read at 3.2 GB/s. This helps sequential I/O
+such as loading weights; it is not a direct generation-speed optimization.
+Bind the service to the mount lifecycle in `/etc/systemd/system/nfs-shared-readahead.service`:
 ```ini
 [Unit]
 Description=Raise read-ahead on /mnt/shared (NFS over RDMA) for model loading
 Requires=mnt-shared.mount
 After=mnt-shared.mount
+PartOf=mnt-shared.mount
 
 [Service]
 Type=oneshot
@@ -200,18 +206,35 @@ ExecStart=/bin/sh -c 'echo 16384 > /sys/class/bdi/$(mountpoint -d /mnt/shared)/r
 RemainAfterExit=yes
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=mnt-shared.mount
 ```
+
+After editing the unit, run on the worker (with the NFS mount active):
+```bash
+sudo systemctl daemon-reload
+sudo systemctl reenable nfs-shared-readahead.service
+sudo systemctl start nfs-shared-readahead.service
+findmnt -M /mnt/shared -t nfs,nfs4
+cat /sys/class/bdi/$(mountpoint -d /mnt/shared)/read_ahead_kb
+```
+If an already-active oneshot needs to reapply read-ahead, use `sudo systemctl restart nfs-shared-readahead.service`.
+Expect `16384`. Before rebooting, stop vLLM, unmount `/mnt/shared` on the worker, reboot the head,
+wait for its NFS/RDMA export, then reboot the worker and verify the mount and service.
+If the boot-time mount fails, wait for the head and run `sudo systemctl start mnt-shared.mount` on
+spark-02. Automatic recovery when the worker boots first is not implemented; never start or download
+models into an unmounted worker `/mnt/shared` directory.
 
 ## Model configuration
 
 ### Which model to run
 **Default: `qwen3.8-flash-next`.** Switch with `uv run spark-cluster model <name>`.
-Recommendations come from side-by-side tests on this cluster (vLLM 0.32, server-default effort):
+Recommendations come from historical side-by-side tests (vLLM 0.32, server-default effort).
+The default row includes the December 2026 speed results; quality scores and other model rows are
+historical and have not been rerun on vLLM 0.35.
 
 | `MODEL_NAME` | Use for | Speed (tok/s) | Notes |
 |---|---|---|---|
-| `qwen3.8-flash-next` | **default**: chat, code, vision, tools | 43–51 | only model with zero errors on every coding test, and the best self-written unit tests; 2.7 s short replies. MTP (2 drafts) gives ~1.5× over no MTP. 0.70 memory leaves ~24 GB free per node, 629K-token KV cache. Startup ~11 min (`up` frees memory first, see below) |
+| `qwen3.8-flash-next` | **default**: chat, code, vision, tools | 44.6 prose / 54.6 code | Historical coding/vision results justified the default. Current profile: MTP 3, 4 sequences, 16K batch, 262144 context, 0.70 memory. Observed 418875-token KV cache, ~24–25 GiB system memory available per node, 7m39s startup. |
 | `qwen3.8-27b` | fast restarts; fine-tuning base | 34–44 | strong on images and video; starts in ~6 min with no compaction, leaves ~42 GB free. Keep effort `low` (`medium`/`xhigh` can think until the token limit) |
 | `openai/gpt-oss-120b` (`gpt-oss-120b`) | fastest strong text model | 55–58 | no vision; at `high` effort as accurate as Flash-Next on hard code |
 | `gemma-4-26b-a4b` | quick chat | 44–50 | fastest replies, but misses edge cases on hard code; weak vision, no audio |
@@ -290,7 +313,9 @@ These are hard-won on GB10 unified memory; change them one at a time, in `cluste
 
 | Setting | Value | Why |
 |---|---|---|
-| `NCCL_IB_HCA` | `roceP2p1s0f0` | the active RoCE device |
+| `NCCL_IB_HCA` | `roceP2p1s0f0,rocep1s0f0` | both active RoCE devices |
+| `NCCL_IB_GID_INDEX` | 3 | IPv4 RoCE v2 GID on both devices; verify on each host |
+| `NCCL_CROSS_NIC` | 0 | match rails between nodes for a ring/tree; not a single-rail restriction |
 | `NCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME` | `enP2p1s0f0np0` | keep bootstrap traffic on the mesh |
 | `NCCL_NET_GDR_LEVEL` | 0 | GPUDirect RDMA disabled |
 | `NCCL_IB_GDR_DMABUF_ENABLE` | 0 | **required**: DMABUF hangs on GB10 with many communicators |
@@ -306,7 +331,8 @@ Containers get `/dev/infiniband`, `memlock: -1`, `apparmor:unconfined`, and `IPC
 The readiness summary and `status` show it. By hand:
 ```bash
 docker logs vllm-server 2>&1 | grep -E "NET/IB : Using|via NET/"
-# expect: NET/IB : Using [0]roceP2p1s0f0:1/RoCE   and   via NET/IB/0
+# expect: NET/IB : Using [0]rocep1s0f0:1/RoCE [1]roceP2p1s0f0:1/RoCE
+# device ordering may differ; check both ranks and both device names
 # bad:    NET/Socket  (TCP fallback)
 ```
 A warning `ibv_query_port_speed failed ... Protocol not supported` at startup is harmless.
@@ -326,8 +352,10 @@ runs the kernel and driver listed under "Hardware Context" in [CLAUDE.md](../CLA
   `sync`/`model` is running. If it died, rerun with `--force-unlock`.
 - **ssh: Could not resolve hostname.** Happens now and then from the control machine; every SSH
   call retries a few times before giving up.
-- **RDMA bandwidth test** (no sudo): `ib_write_bw -d roceP2p1s0f0 -R -F -q 4 -D 5 --report_gbits`
-  on one node, the same plus the other node's mesh IP on the other. Expect ≈111.7 Gb/s.
+- **RDMA bandwidth test**: stop inference first, then follow the concurrent two-rail `ib_write_bw`
+  procedure in the [RoCE setup guide](../multi_node_gpu_cluster_with_rdma/setup.md).
+  December measurements: about 98 Gb/s per rail simultaneously (~196 Gb/s aggregate).
+  This is raw RDMA write bandwidth, not NCCL collective or inference throughput.
 
 ## References
 - [vLLM multi-node serving](https://docs.vllm.ai/en/latest/serving/parallelism_scaling.html)
