@@ -24,7 +24,8 @@ multi_node_gpu_cluster_with_rdma/
 Every deployment mounts `docker/config` read-only at `/config` and runs `python3 /config/launch.py`.
 See [docker/README.md](docker/README.md) for `cluster.yml`, the `spark-cluster` commands, the registry
 format, host setup and NCCL tuning, and [docs/architecture.md](docs/architecture.md) for how the
-pieces fit together (with diagrams).
+pieces fit together (with diagrams). The [December 2026 performance baseline](docs/performance-baseline-2026-12.md)
+records the tested vLLM 0.35 dual-rail configuration, measurements and remaining validation work.
 
 ## Running
 
