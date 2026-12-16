@@ -14,7 +14,7 @@ env:                                   # identical on every node
   # One image for all models. Upstream images need entrypoint /usr/bin/env (their default,
   # `vllm serve`, would swallow the launcher command). NGC images (nvcr.io/nvidia/vllm) need
   # /opt/nvidia/nvidia_entrypoint.sh, which enables CUDA forward compatibility on driver 595.
-  VLLM_IMAGE: vllm/vllm-openai:v0.32.0
+  VLLM_IMAGE: vllm/vllm-openai:v0.35.0
   VLLM_ENTRYPOINT: /usr/bin/env
 
   # Host folders, shared by spark-01 over NFS/RDMA (one copy of each model)
@@ -23,9 +23,9 @@ env:                                   # identical on every node
   TIKTOKEN_ENCODINGS_BASE: /etc/encodings   # where HARMONY_ENCODINGS is mounted (gpt-oss tokenizer)
 
   # NCCL / RDMA: hard-won on GB10 unified memory; change one at a time.
-  NCCL_IB_HCA: roceP2p1s0f0              # the active RoCE device
+  NCCL_IB_HCA: "roceP2p1s0f0,rocep1s0f0" # both directly connected RoCE rails; see host setup
   NCCL_IB_DISABLE: 0
-  NCCL_IB_GID_INDEX: 0
+  NCCL_IB_GID_INDEX: 3                  # IPv4 RoCE v2 on both rails (verify with show_gids)
   NCCL_SOCKET_IFNAME: enP2p1s0f0np0      # bootstrap traffic stays on the mesh (also GLOO_SOCKET_IFNAME)
   NCCL_NET_GDR_LEVEL: 0                  # GPUDirect RDMA off: DMABUF hangs on GB10 with many communicators
   NCCL_IB_GDR_DMABUF_ENABLE: 0           # required: vLLM creates 60+ communicators, each triggering DMABUF
@@ -34,7 +34,7 @@ env:                                   # identical on every node
   NCCL_IB_TIMEOUT: 23                    # stability
   NCCL_IB_RETRY_CNT: 7                   # stability
   NCCL_TIMEOUT: 60                       # seconds per NCCL operation
-  NCCL_CROSS_NIC: 0                      # single-NIC path
+  NCCL_CROSS_NIC: 0                      # keep each ring/tree on matching rails across nodes
   NCCL_DEBUG: INFO                       # spark-cluster reads the transport line ("NET/IB : Using") from the log
   NCCL_DEBUG_SUBSYS: INIT,NET,IB
 

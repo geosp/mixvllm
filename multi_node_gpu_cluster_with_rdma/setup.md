@@ -1,116 +1,210 @@
 # Multi-Node GPU Cluster with RDMA Setup Guide
 
-This guide documents the complete process for setting up inter-node GPU communication using RDMA over Converged Ethernet (RoCE) between NVIDIA DGX Spark nodes.
+Current two-node DGX Spark serving setup (December 2026). The second direct cable adds an
+independent RoCE rail to the primary mesh. Management, NFS and bootstrap remain on their existing
+networks. See [the performance baseline](../docs/performance-baseline-2026-12.md) for measured gains
+and [Docker configuration](../docker/README.md) for the serving launcher.
 
-## Important: Network and Hostname Configuration
+## Topology and requirements
 
-The nodes have multiple network interfaces and hostnames:
-- **Main hostnames**: spark-01, spark-02 (10.0.0.x network - regular ethernet)
-- **Mesh hostnames**: spark-01-mesh, spark-02-mesh (192.168.100.x network - high-speed RDMA)
-- **RDMA traffic uses the 192.168.100.x mesh network exclusively**
+- Two GB10 DGX Sparks, DGX OS 7.6, ARM64, kernel 6.17.0-1032-nvidia, driver 595.99.02.
+- Two connected RDMA paths (each sustained approximately 98 Gb/s in the tests) between the nodes, `rdma` and perftest (`ib_write_bw`).
+- Working management SSH, the primary RDMA NFS export/mount, and local console access or a
+  management connection independent of the RDMA links for network changes.
 
-When running MPI/NCCL commands, always use the mesh network IP addresses (192.168.100.1, 192.168.100.2) for best reliability.
+| Network | spark-01 | spark-02 | Ethernet device | RDMA device |
+|---|---|---|---|---|
+| Management | 10.0.0.96 | 10.0.0.22 | `enP7s7` | n/a |
+| Primary rail (NFS + NCCL + bootstrap) | 192.168.100.1/24 | 192.168.100.2/24 | `enP2p1s0f0np0` | `roceP2p1s0f0` |
+| Second rail (NCCL) | 192.168.101.1/24 | 192.168.101.2/24 | `enp1s0f0np0` | `rocep1s0f0` |
 
-## Table of Contents
-1. [Prerequisites](#prerequisites)
-2. [Environment Overview](#environment-overview)
-3. [Initial System Check](#initial-system-check)
-4. [Installing Dependencies](#installing-dependencies)
-5. [System Optimization](#system-optimization)
-6. [Building NCCL Tests](#building-nccl-tests)
-7. [Testing Inter-Node Communication](#testing-inter-node-communication)
-8. [Making Configuration Persistent](#making-configuration-persistent)
-9. [Verification](#verification)
-10. [Troubleshooting](#troubleshooting)
+Device names are case-sensitive. Both rails use MTU 9000 and IPv4 RoCE v2 GID index 3 **on these
+hosts**; confirm the GID index on your hardware rather than assuming it. No default gateway is
+needed on either direct mesh subnet. Keep `spark-01-mesh` / `spark-02-mesh` on 192.168.100.x.
 
-## Prerequisites
+## 1. Inspect before changing anything
 
-### Hardware Requirements
-- 2× NVIDIA DGX Spark nodes (or similar)
-- NVIDIA GPUs with GPUDirect RDMA support
-- Mellanox ConnectX NICs (or similar RDMA-capable NICs)
-- RoCE/InfiniBand cable connecting the nodes
-- CUDA 13.0+ installed
-
-### Software Requirements
-- Ubuntu 22.04+ (ARM64 in this case)
-- NVIDIA drivers installed
-- Basic networking configured
-
-## Environment Overview
-
-### Test Environment Specifications
-- **Nodes**: spark-01-mesh (192.168.100.1), spark-02-mesh (192.168.100.2)
-- **GPUs**: NVIDIA GB10 (1 per node)
-- **CUDA**: 13.0.88
-- **NICs**: Mellanox ConnectX-7 (4 ports per node, 1 cable connected)
-- **Network**: 192.168.100.x/24 for high-speed RDMA mesh traffic
-- **Expected Performance**: 12+ GB/s inter-node bandwidth
-
-## Initial System Check
-
-### Step 1: Verify GPU and CUDA Installation
-
-Run on both nodes:
+Run on the control machine with SSH to both nodes:
 
 ```bash
-# Check hostname
-hostname
-
-# Check GPU detection
-nvidia-smi -L
-
-# Check CUDA version
-nvcc --version
-
-# Check GPU-NIC topology
-nvidia-smi topo -m
+for node in spark-01 spark-02; do
+  echo "===== $node ====="
+  ssh "$node" '
+    nvidia-smi
+    ip -br -4 addr
+    ip -4 route
+    rdma link show
+    show_gids
+    nmcli -f NAME,TYPE,DEVICE connection show
+    systemctl cat disable-unused-nics.service
+    cat /usr/local/bin/disable-unused-nics.sh
+  '
+done
 ```
 
-Expected output shows GPU with NODE-level connection to NICs (good for GPUDirect RDMA).
+Stop serving with the control machine's existing cluster configuration before applying network
+changes (`uv run spark-cluster down`, or use `-c <active-cluster-file>`). Finish active agent tasks
+first. Keep management SSH and the primary NFS rail intact.
 
-### Step 2: Identify RDMA Interfaces
+## 2. Persist the second rail
+
+Inspect and back up the current host network configuration before editing. These are the
+settings used on the two named nodes, not a universal provisioning script.
+
+### spark-01 (Netplan / NetworkManager)
+
+The head already had `/etc/netplan/91-disable-unused-interfaces.yaml` with
+`enp1s0f0np0` configured for manual activation. Edit that interface's existing stanza (use
+`sudo vi /etc/netplan/91-disable-unused-interfaces.yaml`); remove its
+`activation-mode: manual` and preserve the other unused interface's stanza. The active
+second-rail stanza should contain:
+
+```yaml
+network:
+  version: 2
+  ethernets:
+    enp1s0f0np0:
+      renderer: NetworkManager
+      dhcp4: false
+      dhcp6: false
+      addresses: [192.168.101.1/24]
+      mtu: 9000
+      optional: true
+```
+
+This is a fragment showing only the relevant interface, not a replacement for the full existing
+file. Check with `sudo netplan generate`; apply from a safe management session or local console
+using `sudo netplan try`. Verify that the generated `netplan-enp1s0f0np0` profile autoconnects.
+
+### spark-02 (NetworkManager)
+
+On the worker the existing persistent profile for `enp1s0f0np0` was `Wired connection 4`.
+Confirm its name and interface before modifying it; the temporary externally connected
+profile is not the persistent profile.
 
 ```bash
-# List all network interfaces
-ip link show
+nmcli -f connection.id,connection.interface-name,connection.autoconnect,ipv4.method,ipv4.addresses \
+  connection show "Wired connection 4"
+sudo nmcli connection modify "Wired connection 4" \
+  ipv4.method manual ipv4.addresses 192.168.101.2/24 \
+  ipv4.gateway "" ipv4.never-default yes ipv6.method disabled \
+  802-3-ethernet.mtu 9000 connection.autoconnect yes
+sudo nmcli connection up "Wired connection 4"
+```
 
-# Check for Mellanox devices
-lspci | grep -i mellanox
+### Both nodes: stop the boot service from disabling the new rail
 
-# Check RDMA devices
-ls /sys/class/infiniband/
+On both nodes the existing `disable-unused-nics.service` was still executing
+`ip link set dev enp1s0f0np0 down` at boot. This overrode the persistent network profiles.
+Edit `/usr/local/bin/disable-unused-nics.sh` with sudo/vi, removing **only** the line that
+forces `enp1s0f0np0` down. Keep the two unused ports
+`enp1s0f1np1` and `enP2p1s0f1np1` disabled. The service can remain enabled;
+verify the script before restarting it:
 
-# Check RDMA link status
+```bash
+cat /usr/local/bin/disable-unused-nics.sh
+sudo systemctl restart disable-unused-nics.service
 rdma link show
+ip -br -4 addr
 ```
 
-Identify active RDMA interfaces. In our case:
-- `roceP2p1s0f0` → `enP2p1s0f0np0` (active, used for RDMA)
-
-### Step 3: Verify Network Connectivity
+Both intended devices should report ACTIVE / LINK_UP. Check the persistent profiles
+for MTU 9000 and autoconnect; ensure the original primary-rail address and route are unchanged.
+Both sides should pass a jumbo-frame ping (example from spark-01):
 
 ```bash
-# From spark-01-mesh (192.168.100.1)
-ping -c 1 spark-02-mesh  # or use IP: 192.168.100.2
-ping -c 1 192.168.100.2
-
-# From spark-02-mesh (192.168.100.2)
-ping -c 1 spark-01-mesh  # or use IP: 192.168.100.1
-ping -c 1 192.168.100.1
+ping -c 3 -I enP2p1s0f0np0 -M do -s 8972 192.168.100.2
+ping -c 3 -I enp1s0f0np0 -M do -s 8972 192.168.101.2
+show_gids
 ```
 
-Note: The hosts file should have:
+Repeat from spark-02 toward the .1 addresses. Verify index 3 is IPv4 v2 on each
+active HCA on both hosts.
+
+## 3. NFS lifecycle and reboot validation
+
+Keep `/mnt/shared` on the original rail. See the [NFS host setup and read-ahead unit](../docker/README.md#host-setup)
+for the mount options and the mount-bound `nfs-shared-readahead.service`.
+With serving stopped, unmount on spark-02 (`sudo umount /mnt/shared`), reboot spark-01
+and wait until its RDMA export is available, then reboot spark-02. Do not force a busy mount
+to unmount; stop its users first.
+
+After reboot, repeat the checks above and verify on spark-02:
+
 ```bash
-192.168.100.1   spark-01-mesh
-192.168.100.2   spark-02-mesh
+findmnt -M /mnt/shared -t nfs,nfs4
+systemctl is-active nfs-shared-readahead.service
+cat /sys/class/bdi/$(mountpoint -d /mnt/shared)/read_ahead_kb
 ```
 
-## Installing Dependencies
+Expect `192.168.100.1:/mnt/shared`, `proto=rdma`, active service, 16384 KiB read-ahead.
+If the mount failed because the head was unavailable, wait for the head, then
+`sudo systemctl start mnt-shared.mount` and repeat the checks. Automatic recovery
+from a worker-first boot remains deferred. Do not write into the unmounted directory.
 
-Run on **both nodes**:
+## 4. Measure both physical rails concurrently
 
-### Step 1: Install Build Tools and MPI
+With inference stopped, on spark-01 run:
+
+```bash
+ib_write_bw -d rocep1s0f0 -x 3 -p 12000 -F --report_gbits -D 10 &
+ib_write_bw -d roceP2p1s0f0 -x 3 -p 12001 -F --report_gbits -D 10 &
+wait
+```
+
+In another terminal, on spark-02 run:
+
+```bash
+ib_write_bw -d rocep1s0f0 -x 3 -p 12000 -F --report_gbits -D 10 192.168.101.1 &
+ib_write_bw -d roceP2p1s0f0 -x 3 -p 12001 -F --report_gbits -D 10 192.168.100.1 &
+wait
+```
+
+Each command is a single-port 64 KiB RDMA write test; the concurrent aggregate
+was approximately 98.02 + 98.02 = 196.04 Gb/s (24.5 GB/s decimal). This does not measure
+GPU-to-GPU NCCL collective bandwidth or guarantee 2x inference speed.
+If a port is already occupied, inspect `pgrep -a -x ib_write_bw` and stop only
+stale benchmark processes before retrying. Do not benchmark during production inference.
+
+## 5. Use the dual-rail serving configuration
+
+`docker/cluster.yml` is the source of truth for container environment variables:
+
+```yaml
+NCCL_IB_HCA: "roceP2p1s0f0,rocep1s0f0"
+NCCL_IB_GID_INDEX: 3
+NCCL_SOCKET_IFNAME: enP2p1s0f0np0
+NCCL_NET_GDR_LEVEL: 0
+NCCL_IB_GDR_DMABUF_ENABLE: 0
+NCCL_CROSS_NIC: 0
+```
+
+Keep the existing head-only `NCCL_NET_PLUGIN: none` and other stability/QoS settings.
+GPUDirect remains disabled because the previous GB10 configuration hung with DMABUF.
+A shell profile or MPI test setting is not the serving configuration.
+
+From the control machine, with all repositories at the same clean commit:
+
+```bash
+uv run spark-cluster check
+uv run spark-cluster sync --dry-run
+uv run spark-cluster up --timeout 45
+ssh spark-01 'docker logs vllm-server 2>&1 | grep -F "NET/IB : Using" | sort -u'
+ssh spark-02 'docker logs vllm-worker 2>&1 | grep -F "NET/IB : Using" | sort -u'
+```
+
+Both logs should list both HCA names with RoCE; the OOB interface should remain
+`enP2p1s0f0np0` on 192.168.100.x. Device detection is not itself proof of how
+much collective traffic uses each rail. For single-rail fallback, use a copy of
+the cluster YAML with `NCCL_IB_HCA: roceP2p1s0f0` and a verified GID index
+(the original baseline used 0; the updated IPv4 RoCE v2 configuration uses 3).
+Keep the rest unchanged and restart using `-c`. See the performance baseline for full rollback.
+
+## Optional standalone NCCL/MPI diagnostics (historical)
+
+These older host-installed MPI/NCCL diagnostics are not required for MixVLLM serving or the dual-rail raw RDMA test. They were not rerun in December; use versions appropriate to your host OS and CUDA installation. Do not replace the container's NCCL or driver to run this guide. Run on **both nodes**:
+
+### Install Build Tools and MPI
 
 ```bash
 sudo apt update
@@ -121,7 +215,7 @@ which mpirun
 mpirun --version
 ```
 
-### Step 2: Install NCCL
+### Install NCCL
 
 ```bash
 # Add NVIDIA repository (if not already added)
@@ -136,7 +230,7 @@ sudo apt install -y libnccl2 libnccl-dev
 ls /usr/include/nccl.h
 ```
 
-## System Optimization
+### Optional host tuning (historical)
 
 Run on **both nodes**:
 
@@ -169,18 +263,18 @@ echo -e "* soft memlock unlimited\n* hard memlock unlimited" | sudo tee -a /etc/
 ```bash
 # Set MTU on RDMA interfaces (adjust interface names as needed)
 sudo ip link set dev enP2p1s0f0np0 mtu 9000
+sudo ip link set dev enp1s0f0np0 mtu 9000
 
 # Verify
 ip link show enP2p1s0f0np0 | grep mtu
 ```
 
-## Building NCCL Tests
+### Building NCCL Tests
 
-Run on **both nodes**:
+Use a fresh working directory on **both nodes** (avoid overwriting an existing build):
 
 ```bash
-cd /tmp
-rm -rf nccl-tests
+cd "$(mktemp -d)"
 
 # Clone NCCL tests
 git clone https://github.com/NVIDIA/nccl-tests.git
@@ -198,9 +292,9 @@ ls /usr/local/nccl-tests/ | grep all_reduce
 /usr/local/nccl-tests/all_reduce_perf --help | head -5
 ```
 
-## Testing Inter-Node Communication
+### Testing Inter-Node Communication
 
-### Step 1: Setup Passwordless SSH
+#### Setup Passwordless SSH
 
 On spark-01 (main hostname):
 
@@ -232,7 +326,7 @@ Host spark-02-mesh
     User geo
 ```
 
-### Step 2: Run NCCL Performance Test
+#### Run NCCL Performance Test
 
 From spark-01 (using the mesh network):
 
@@ -246,326 +340,22 @@ mpirun -np 2 -H 192.168.100.1,192.168.100.2 \
   --mca oob_tcp_if_include enP2p1s0f0np0 \
   -x DISPLAY="" \
   -x NCCL_DEBUG=INFO \
-  -x NCCL_IB_HCA=roceP2p1s0f0 \
+  -x NCCL_IB_HCA=roceP2p1s0f0,rocep1s0f0 \
+  -x NCCL_IB_GID_INDEX=3 \
   -x NCCL_SOCKET_IFNAME=enP2p1s0f0np0 \
-  -x NCCL_NET_GDR_LEVEL=5 \
+  -x NCCL_NET_GDR_LEVEL=0 \
+  -x NCCL_IB_GDR_DMABUF_ENABLE=0 \
+  -x NCCL_CROSS_NIC=0 \
   /usr/local/nccl-tests/all_reduce_perf -b 8 -e 512M -f 2 -g 1
 ```
 
 Note: Using IP addresses (192.168.100.1, 192.168.100.2) is more reliable than hostnames for MPI.
 
 Expected results:
-- Should see "NET/IB : Using [0]roceP2p1s0f0:1/RoCE"
-- Large message bandwidth: ~12 GB/s
-- No TCP fallback warnings
+- Check that both intended HCAs appear in NET/IB and that there is no TCP fallback.
+- The old single-rail run measured about 12 GB/s on large all-reduces; dual-rail NCCL collective bandwidth was not measured in the December experiment.
 
-## Making Configuration Persistent
+## References
 
-### Step 1: Persistent Network Configuration
-
-On **both nodes**, create netplan configuration for persistent MTU:
-
-```bash
-# Check existing netplan files
-ls /etc/netplan/
-
-# If your RDMA interface isn't configured with MTU 9000, create/edit:
-sudo tee /etc/netplan/90-rdma-mtu.yaml << 'EOF'
-network:
-  version: 2
-  ethernets:
-    enP2p1s0f0np0:
-      renderer: NetworkManager
-      mtu: 9000
-EOF
-
-sudo chmod 600 /etc/netplan/90-rdma-mtu.yaml
-sudo netplan apply
-```
-
-### Step 2: Disable Unused Interfaces
-
-Create service to disable unused NICs on **both nodes**:
-
-```bash
-# Create systemd service
-sudo tee /etc/systemd/system/disable-unused-nics.service << 'EOF'
-[Unit]
-Description=Disable Unused RDMA NICs
-After=network.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/bin/disable-unused-nics.sh
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-# Create the script
-sudo tee /usr/local/bin/disable-unused-nics.sh << 'EOF'
-#!/bin/bash
-# Force unused interfaces down
-ip link set dev enp1s0f0np0 down 2>/dev/null
-ip link set dev enp1s0f1np1 down 2>/dev/null
-ip link set dev enP2p1s0f1np1 down 2>/dev/null
-echo "Disabled unused NICs at $(date)"
-EOF
-
-sudo chmod +x /usr/local/bin/disable-unused-nics.sh
-sudo systemctl daemon-reload
-sudo systemctl enable disable-unused-nics.service
-sudo systemctl start disable-unused-nics.service
-```
-
-### Step 3: RDMA Optimization Service
-
-Create optimization service on **both nodes**:
-
-```bash
-# Create systemd service
-sudo tee /etc/systemd/system/rdma-optimize.service << 'EOF'
-[Unit]
-Description=RDMA Performance Optimization
-After=network.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/bin/rdma-optimize.sh
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-# Create optimization script
-sudo tee /usr/local/bin/rdma-optimize.sh << 'EOF'
-#!/bin/bash
-# RDMA Performance Optimization
-
-# Set network buffer sizes
-sysctl -w net.core.rmem_max=268435456
-sysctl -w net.core.wmem_max=268435456
-
-# Ensure MTU is 9000 on active interface
-ip link set dev enP2p1s0f0np0 mtu 9000 2>/dev/null
-
-# Try to load optional peer memory modules
-modprobe nv_peer_mem 2>/dev/null || true
-modprobe nvidia-peermem 2>/dev/null || true
-
-echo "RDMA optimization applied at $(date)"
-EOF
-
-sudo chmod +x /usr/local/bin/rdma-optimize.sh
-sudo systemctl daemon-reload
-sudo systemctl enable rdma-optimize.service
-sudo systemctl start rdma-optimize.service
-```
-
-### Step 4: NCCL Environment Variables
-
-Set NCCL environment variables on **both nodes**:
-
-```bash
-# Create NCCL environment file
-sudo tee /etc/profile.d/nccl-env.sh << 'EOF'
-# NCCL Environment Variables for Multi-node GPU
-export NCCL_IB_HCA=roceP2p1s0f0
-export NCCL_SOCKET_IFNAME=enP2p1s0f0np0
-export NCCL_NET_GDR_LEVEL=5
-# Optional: Uncomment for debugging
-# export NCCL_DEBUG=INFO
-EOF
-
-sudo chmod +x /etc/profile.d/nccl-env.sh
-
-# Load for current session
-source /etc/profile.d/nccl-env.sh
-```
-
-### Step 5: Create Test Script
-
-Create test script on **both nodes**:
-
-```bash
-tee ~/test_rdma_cluster.sh << 'EOF'
-#!/bin/bash
-echo "==================================="
-echo "RDMA Cluster Configuration Test"
-echo "==================================="
-echo ""
-
-# Check environment variables
-echo "1. NCCL Environment Variables:"
-echo "   NCCL_IB_HCA=$NCCL_IB_HCA"
-echo "   NCCL_SOCKET_IFNAME=$NCCL_SOCKET_IFNAME"
-echo "   NCCL_NET_GDR_LEVEL=$NCCL_NET_GDR_LEVEL"
-echo ""
-
-# Check network settings
-echo "2. Network Settings:"
-echo -n "   Buffer sizes: "
-sysctl net.core.rmem_max net.core.wmem_max | grep -oE "[0-9]+" | tail -2 | xargs
-echo -n "   MTU on enP2p1s0f0np0: "
-ip link show enP2p1s0f0np0 | grep -oE "mtu [0-9]+" | awk '{print $2}'
-echo ""
-
-# Check interface status
-echo "3. Interface Status:"
-for iface in enp1s0f0np0 enP2p1s0f0np0; do
-    state=$(ip link show $iface 2>/dev/null | grep -oE "state [A-Z]+" | awk '{print $2}')
-    echo "   $iface: ${state:-not found}"
-done
-echo ""
-
-# Quick RDMA test
-echo "4. Quick RDMA Test (if on spark-01):"
-# Note: spark-01 is the main hostname, spark-01-mesh is for the 192.168.100.x network
-if [[ "$(hostname)" =~ ^spark-01 ]]; then
-    echo "   Running bandwidth test on mesh network..."
-    mpirun -np 2 -H 192.168.100.1,192.168.100.2 \
-        --mca btl_tcp_if_include enP2p1s0f0np0 \
-        --mca oob_tcp_if_include enP2p1s0f0np0 \
-        -x DISPLAY="" \
-        /usr/local/nccl-tests/all_reduce_perf -b 256M -e 512M -f 2 -g 1 2>&1 | \
-        grep -E "512M|Avg bus"
-else
-    echo "   (Run from spark-01 for RDMA test)"
-fi
-EOF
-
-chmod +x ~/test_rdma_cluster.sh
-```
-
-## Verification
-
-### Final Test
-
-After completing all steps on both nodes:
-
-1. Run the test script on both nodes:
-```bash
-~/test_rdma_cluster.sh
-```
-
-2. From spark-01, run full bandwidth test:
-```bash
-mpirun -np 2 -H 192.168.100.1,192.168.100.2 \
-  --mca btl_tcp_if_include enP2p1s0f0np0 \
-  --mca oob_tcp_if_include enP2p1s0f0np0 \
-  -x DISPLAY="" \
-  /usr/local/nccl-tests/all_reduce_perf -b 256M -e 512M -f 2 -g 1 2>&1 | \
-  grep -E "512M|Avg bus"
-```
-
-Expected output:
-```
-# Avg bus bandwidth    : ~12.04 GB/s
-```
-
-### After Reboot
-
-The configuration should persist after reboot. To verify:
-
-1. Reboot both nodes
-2. Run `~/test_rdma_cluster.sh` on both nodes
-3. Run the bandwidth test from spark-01
-
-## Troubleshooting
-
-### Common Issues and Solutions
-
-#### 1. SSH Authorization Errors
-```bash
-# Fix SSH key permissions
-chmod 600 ~/.ssh/id_ed25519
-chmod 644 ~/.ssh/id_ed25519.pub
-
-# Ensure passwordless SSH using mesh network IPs
-ssh-copy-id geo@192.168.100.2  # from spark-01
-ssh-copy-id geo@192.168.100.1  # from spark-02
-```
-
-#### 2. NCCL Falls Back to TCP
-- Check RDMA device is active: `rdma link show`
-- Verify correct interface names in NCCL_IB_HCA
-- Ensure MTU 9000 is set end-to-end
-- Check firewall isn't blocking RDMA ports
-
-#### 3. Low Bandwidth
-- Verify MTU 9000: `ip link show enP2p1s0f0np0 | grep mtu`
-- Check cable quality and connection
-- Ensure no other traffic on the RDMA network
-- Verify GPUDirect is enabled: `nvidia-smi topo -m`
-
-#### 4. MPI Connection Issues
-- Disable firewall temporarily for testing: `sudo ufw disable`
-- Specify network interface explicitly with `--mca` options
-- Use IP addresses (192.168.100.1, 192.168.100.2) instead of hostnames for reliability
-- Check /etc/hosts has correct mesh network entries:
-  ```
-  192.168.100.1   spark-01-mesh
-  192.168.100.2   spark-02-mesh
-  ```
-
-#### 5. Build Errors
-- For MPI headers not found: Use `CC=mpicc CXX=mpicxx` in make command
-- For NCCL headers not found: Install libnccl-dev package
-- For CUDA issues: Verify CUDA_HOME=/usr/local/cuda is correct
-
-## Next Steps
-
-With the cluster configured, you can now:
-
-1. **Run Distributed PyTorch Training**
-```python
-# Example PyTorch distributed initialization
-import torch.distributed as dist
-dist.init_process_group(backend='nccl')
-```
-
-2. **Deploy vLLM for Distributed Inference**
-```bash
-# On spark-01 (using mesh network for coordination)
-vllm serve model_name \
-  --tensor-parallel-size 2 \
-  --distributed-init-method tcp://192.168.100.1:29500
-
-# On spark-02 (connecting to spark-01-mesh)
-vllm serve model_name \
-  --tensor-parallel-size 2 \
-  --distributed-init-method tcp://192.168.100.1:29500
-```
-
-3. **Scale Your Workloads**
-- Use the 12 GB/s bandwidth for model parallelism
-- Distribute large models across nodes
-- Implement data parallel training
-
-## Performance Expectations
-
-With this setup, you should achieve:
-- **Small messages (< 1KB)**: Low bandwidth due to overhead
-- **Medium messages (1MB-100MB)**: 2-10 GB/s
-- **Large messages (> 100MB)**: 11-12+ GB/s
-- **Average bandwidth**: ~3.6-3.7 GB/s across all sizes
-
-## Additional Resources
-
-- [NCCL Documentation](https://docs.nvidia.com/deeplearning/nccl/)
-- [GPUDirect RDMA](https://docs.nvidia.com/cuda/gpudirect-rdma/)
-- [NVIDIA Collective Communications Library](https://github.com/NVIDIA/nccl)
-- [NCCL Tests Repository](https://github.com/NVIDIA/nccl-tests)
-
-## Notes
-
-- This setup uses a single cable between nodes
-- The configuration focuses on `roceP2p1s0f0` interface
-- Unused interfaces are disabled to prevent interference
-- All settings persist across reboots
-- Environment tested on NVIDIA DGX Spark with Ubuntu 24.04 ARM64
-
----
-*Configuration tested and verified to achieve 12+ GB/s inter-node GPU bandwidth*
+- [NCCL documentation](https://docs.nvidia.com/deeplearning/nccl/)
+- [NCCL Tests repository](https://github.com/NVIDIA/nccl-tests)

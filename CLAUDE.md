@@ -35,7 +35,7 @@ multi_node_gpu_cluster_with_rdma/setup.md   # RoCE host setup
 
 ## Tech Stack
 
-- **Cluster image:** `vllm/vllm-openai:v0.32.0` (upstream; entrypoint `/usr/bin/env`), set once as
+- **Cluster image:** `vllm/vllm-openai:v0.35.0` (upstream; entrypoint `/usr/bin/env`), set once as
   `VLLM_IMAGE` in `docker/cluster.yml`
 - **spark-cluster:** Python ≥ 3.11, PyYAML and `rich` only, managed with **uv** (`uv.lock` is committed)
 - **NCCL** over **RDMA/RoCE** between nodes; model folder shared over NFS/RDMA from spark-01
@@ -71,9 +71,10 @@ MODEL_NAME=gpt-oss-120b python docker/config/launch.py --dry-run   # the vllm se
   control machine (`check` enforces it). Changes to `docker/config` must be committed, pushed and
   pulled before `up`.
 - A model's `tensor-parallel-size` × `pipeline-parallel-size` must equal the node count.
-- Default model `qwen3.8-flash-next` (MTP 2 drafts, 0.70 memory); `qwen3.8-27b` when fast
+- Default model `qwen3.8-flash-next` (MTP 3 drafts, 4 sequences, 16384 batch, 262144 context, 0.70 memory); `qwen3.8-27b` when fast
   restarts or spare memory matter. The lineup is in `docker/README.md` ("Which model to run").
-- Startup takes ~11 min for Flash-Next (two weight-loading passes, ~7 min); `status` shows the
+- Flash-Next reached readiness in 7m39s in the December optimized run; cache state matters.
+  See `docs/performance-baseline-2026-12.md` for measurements and limitations. `status` shows the
   stage and shard progress, `up` prints a readiness summary and appends it to `docs/startups.csv`.
 - Changing commands take `/tmp/spark-cluster.lock` on the head (`--force-unlock` for a dead run).
 - Before starting, `up` drops the page cache and compacts memory on every node through a privileged
@@ -89,7 +90,9 @@ MODEL_NAME=gpt-oss-120b python docker/config/launch.py --dry-run   # the vllm se
 
 - Nodes: NVIDIA DGX Spark — GB10 Grace Blackwell, 121 GB unified memory, DGX OS 7.6, kernel
   6.17.0-1032, driver 595.99.02
-- RDMA mesh on 192.168.100.x (`roceP2p1s0f0` / `enP2p1s0f0np0`), management on 10.0.0.x
+- Dual RoCE rails: 192.168.100.x (`roceP2p1s0f0` / `enP2p1s0f0np0`, bootstrap + NFS)
+  and 192.168.101.x (`rocep1s0f0` / `enp1s0f0np0`); MTU 9000, IPv4 RoCE v2 GID 3 on both.
+  Management on 10.0.0.x. See `multi_node_gpu_cluster_with_rdma/setup.md` for persistent host setup.
 - spark-01 exports `/mnt/shared` (local NVMe) over NFS/RDMA; spark-02 mounts it with
   `proto=rdma` and 16 MB read-ahead (`nfs-shared-readahead.service`)
 - sudo on the nodes asks for a password: give the user ready-to-paste commands for sudo steps

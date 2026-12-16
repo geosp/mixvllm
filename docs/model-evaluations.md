@@ -1,7 +1,8 @@
 # Evaluating a model on the Spark cluster
 
 How to compare a model against the current lineup with the same tests used to pick the default
-(October 2026). Every test talks to the `spark` alias on the cluster, so it measures whatever model
+(October 2026). See the [December 2026 performance baseline](performance-baseline-2026-12.md)
+for later speed experiments; the October quality results remain historical. Every test talks to the `spark` alias on the cluster, so it measures whatever model
 is loaded. Two ways to run it:
 
 - **`/evaluate-model <model>`** in Claude Code: the skill in `.claude/skills/evaluate-model/` does
@@ -99,7 +100,7 @@ same stress numbers. Its new hidden tests also caught three real bugs the curate
    | `--effort low` | sends `reasoning_effort` (default: the server's, from the registry's `default-chat-template-kwargs`) |
    | `--ctk '{"enable_thinking": false}'` | sends `chat_template_kwargs` (Gemma thinking on/off) |
    | `--budget 10000` | `thinking_token_budget` (challenge 2) |
-   | `--repeat N`, `--seed S` | repeats per suite; repeat *k* uses seed `S+k-1` |
+   | `--repeat N`, `--seed S` | repeats for code challenges; repeat *k* uses seed `S+k-1`. The speed suite runs once per invocation; use separate tagged runs for repeated speed samples. |
    | `--prompt-suffix '…'` | appends text to the code prompts |
 
    Effort names differ per model: Qwen accepts `low | medium | xhigh`, DeepSeek `low | high | max`,

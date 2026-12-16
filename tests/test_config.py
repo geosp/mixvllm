@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from spark_cluster.config import (
@@ -5,6 +7,7 @@ from spark_cluster.config import (
     ENV_HEADER,
     ConfigError,
     load_cluster,
+    load_registry,
     node_env,
     render_env,
     set_model_name,
@@ -105,3 +108,36 @@ def test_set_model_name_keeps_comments():
 def test_repo_cluster_file_loads():
     cluster = load_cluster(CLUSTER_FILE)
     assert cluster.head.mesh_ip == node_env(cluster, cluster.nodes[-1])["CLUSTER_MASTER_ADDR"]
+
+def test_dual_rail_env(tmp_path):
+    path = tmp_path / "cluster.yml"
+    path.write_text(SAMPLE.replace(
+        "  NCCL_IB_TC: 106\n",
+        '  NCCL_IB_TC: 106\n'
+        '  NCCL_IB_HCA: "roceP2p1s0f0,rocep1s0f0"\n'
+        '  NCCL_IB_GID_INDEX: 3\n'
+        '  NCCL_SOCKET_IFNAME: enP2p1s0f0np0\n'
+        '  NCCL_NET_GDR_LEVEL: 0\n'
+        '  NCCL_IB_GDR_DMABUF_ENABLE: 0\n'
+        '  NCCL_CROSS_NIC: 0\n',
+    ))
+    cluster = load_cluster(path)
+    for node in cluster.nodes:
+        env = node_env(cluster, node)
+        assert env["NCCL_IB_HCA"] == "roceP2p1s0f0,rocep1s0f0"
+        assert env["NCCL_IB_GID_INDEX"] == "3"
+        assert env["NCCL_SOCKET_IFNAME"] == "enP2p1s0f0np0"
+        assert env["NCCL_NET_GDR_LEVEL"] == env["NCCL_IB_GDR_DMABUF_ENABLE"] == "0"
+        assert env["NCCL_CROSS_NIC"] == "0"
+        assert "NCCL_IB_HCA=roceP2p1s0f0,rocep1s0f0\n" in render_env(cluster, node)
+
+
+def test_qwen_personal_profile():
+    model = load_registry()["models"]["qwen3.8-flash-next"]
+    assert model["tensor-parallel-size"] == 2
+    assert model["enable-expert-parallel"] is True
+    assert model["gpu-memory-utilization"] == 0.70
+    assert model["max-num-seqs"] == 4
+    assert model["max-num-batched-tokens"] == 16384
+    assert model["max-model-len"] == 262144
+    assert json.loads(model["speculative-config"]) == {"method": "mtp", "num_speculative_tokens": 3}
