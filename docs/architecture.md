@@ -18,7 +18,7 @@ flowchart LR
     CL["Clients<br/>Open WebUI, curl, SDKs"]
     SC["Control machine<br/>spark-cluster + docker/cluster.yml"]
 
-    subgraph CLUSTER["DGX Spark nodes · RDMA mesh 192.168.100.x"]
+    subgraph CLUSTER["DGX Spark nodes · dual RDMA rails 192.168.100.x / 192.168.101.x"]
         direction TB
         subgraph S1["spark-01 · rank 0 · 10.0.0.96"]
             V1["vllm-server<br/>API :8000 + TP shard 0"]
@@ -28,7 +28,7 @@ flowchart LR
             V2["vllm-worker<br/>headless, TP shard 1"]
             MNT[("/mnt/shared<br/>NFS mount")]
         end
-        V1 <-- "NCCL over RoCE v2" --> V2
+        V1 <-- "NCCL over both RoCE v2 rails" --> V2
         NVME -- "NFS over RDMA" --> MNT
     end
 
@@ -40,7 +40,8 @@ flowchart LR
 |---|---|---|
 | Rank | 0 (head) | 1 |
 | Management IP | 10.0.0.96 | 10.0.0.22 |
-| Mesh (RDMA) IP | 192.168.100.1 | 192.168.100.2 |
+| Primary mesh IP (NFS/bootstrap) | 192.168.100.1 | 192.168.100.2 |
+| Second RDMA rail IP | 192.168.101.1 | 192.168.101.2 |
 | Container | `vllm-server` | `vllm-worker` |
 | Serves the API | yes, `:8000` | no (`--headless`) |
 | `/mnt/shared` | local NVMe, exported over NFS/RDMA | NFS/RDMA mount, 16 MB read-ahead |
@@ -50,8 +51,8 @@ flowchart LR
 | Traffic | Network | Path |
 |---|---|---|
 | API requests | management (10.0.0.x) | clients → spark-01:8000 |
-| Tensors between GPUs | RDMA mesh (192.168.100.x) | NCCL over RoCE v2 (`roceP2p1s0f0`), about 111 Gb/s; bootstrap over `enP2p1s0f0np0` |
-| Model weights, caches | RDMA mesh | NFS v4.1 over RDMA from spark-01's `/mnt/shared` |
+| Tensors between GPUs | both RDMA subnets | NCCL over RoCE v2 (`roceP2p1s0f0`, `rocep1s0f0`); measured ~196 Gb/s aggregate raw RDMA writes; bootstrap over `enP2p1s0f0np0` |
+| Model weights, caches | primary RDMA mesh (192.168.100.x) | NFS v4.1 over RDMA from spark-01's `/mnt/shared` |
 | Control | management | SSH and HTTP from the control machine |
 
 The model folder lives once, on spark-01's NVMe, and spark-02 reads it over NFS/RDMA. With
@@ -252,10 +253,10 @@ stateDiagram-v2
     ready --> [*]
 ```
 
-Measured on `qwen3.8-flash-next` (124 GiB checkpoint, read in two passes): about 6.5 minutes of
-loading, 3.5 minutes of warmup and graph capture, about 11 minutes in total. `gpt-oss-120b`
-(61 GiB, one pass) is ready in a little over 2 minutes. Every `up` appends its timings to
-`docs/startups.csv` on the control machine (gitignored: a local history, not shared).
+The December optimized `qwen3.8-flash-next` run (124 GiB checkpoint) was ready in 7m39s.
+See the [performance baseline](performance-baseline-2026-12.md) for the measured stages, comparison
+with vLLM 0.32, and caveats on cache state. Historical `gpt-oss-120b` starts took a little over 2 minutes.
+Every `up` appends its timings to `docs/startups.csv` on the control machine (gitignored: a local history, not shared).
 
 The **readiness summary** derives:
 
